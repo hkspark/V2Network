@@ -135,7 +135,7 @@ class SimpleKalmanTracker:
 
         suspicious_pos = position_residual > BSM_RESIDUAL_THRESHOLD
 
-        if not suspicious:
+        if not suspicious_pos:
             K = self.P @ H.T @ np.linalg.inv(S)
 
             self.x = predicted_state + K @ innovation
