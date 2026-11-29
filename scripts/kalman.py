@@ -163,7 +163,7 @@ def compute_kalman_priority(residual, nis):
     Lower score = higher priority in the min-heap.
     """
     # Flag as critical if position residual exceeds threshold (or NIS > 95% chi-square)
-    is_crit = residual > BSM_RESIDUAL_THRESHOLD
+    is_crit = residual < BSM_RESIDUAL_THRESHOLD
 
     # Pure Kalman score based on innovation residual and NIS
     risk_score = (residual * 10.0) + nis
