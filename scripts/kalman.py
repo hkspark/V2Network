@@ -131,7 +131,7 @@ class SimpleKalmanTracker:
         # 4 degrees of freedom, approximately 99% confidence
         nis_threshold = 13.2767
 
-        suspicious_nis = nis > nis_threshold
+        suspicious_nis = nis > nis_threshol
 
         suspicious_pos = position_residual > BSM_RESIDUAL_THRESHOLD
 
