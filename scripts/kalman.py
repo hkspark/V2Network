@@ -131,11 +131,13 @@ class SimpleKalmanTracker:
         # 4 degrees of freedom, approximately 99% confidence
         nis_threshold = 13.2767
 
-        suspicious_nis = nis > nis_threshol
+        suspicious_nis = nis > nis_threshold
 
         suspicious_pos = position_residual > BSM_RESIDUAL_THRESHOLD
+        
+        suspicious = suspicious_pos or suspicious_nis
 
-        if not suspicious_pos:
+        if not suspicious:
             K = self.P @ H.T @ np.linalg.inv(S)
 
             self.x = predicted_state + K @ innovation
@@ -163,7 +165,7 @@ def compute_kalman_priority(residual, nis):
     Lower score = higher priority in the min-heap.
     """
     # Flag as critical if position residual exceeds threshold (or NIS > 95% chi-square)
-    is_crit = residual < BSM_RESIDUAL_THRESHOLD
+    is_crit = residual > BSM_RESIDUAL_THRESHOLD
 
     # Pure Kalman score based on innovation residual and NIS
     risk_score = (residual * 10.0) + nis
