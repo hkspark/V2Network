@@ -1,0 +1,2 @@
+experiment,verify_capacity_k,total_received,total_accepted,total_rejected,total_verified,total_expired,total_forged,total_forged_detected,detection_rate_percent,total_legitimate,false_alarms,false_alarm_rate_percent,true_positives,false_positives,true_negatives,false_negatives,total_critical_arrivals,total_critical_missed,critical_miss_rate_percent,mean_queue_length,max_queue_length,mean_delay
+kalman_ttc_experiment,2,0,0,0,0,0,0,0,0.0,0,0,0.0,0,0,0,0,0,0,0.0,0.0,0,0.0
