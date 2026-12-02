@@ -642,7 +642,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 "closing_speed": closing_speed,
                 "cpa_distance": cpa_distance,
                 "critical": critical,
-                "criticality": criticality
+                "criticality": criticality,
                 "heading_alignment": heading_alignment,
                 "lane_relevance": lane_relevance,
             })
