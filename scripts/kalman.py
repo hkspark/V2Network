@@ -154,7 +154,7 @@ class SimpleKalmanTracker:
             "nis": nis,
             "threshold": BSM_RESIDUAL_THRESHOLD,
             "position_residual": position_residual,
-            "suspicious": suspicious_pos,
+            "suspicious": suspicious,
             "state": self.x.copy()
         }
 
