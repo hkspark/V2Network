@@ -28,6 +28,8 @@ MAX_CRITICALITY_RANGE = 60.0
 CRITICALITY_THRESHOLD = 0.70
 MAX_CLOSING_SPEED_MPS = 30.0
 TTC_DISCREPANCY_THRESHOLD = 1.0
+HEADING_ALIGNMENT_WGT = 0.15
+LANE_RELEVANCE_WGT = 0.10
 
 
 class SimpleKalmanTracker:
@@ -159,23 +161,57 @@ class SimpleKalmanTracker:
             "suspicious": suspicious,
             "state": self.x.copy()
         }
+    
+def calculate_heading_alignment(sender_heading, ego_heading):
 
+    angle_difference = abs(sender_heading - ego_heading) % 360
 
-def compute_ttc_criticality(distance, ttc, closing_speed):
+    if angle_difference > 180:
+        angle_difference = 360 - angle_difference
 
-    # Criticality conditions
+    alignment = max(
+        0.0,
+        math.cos(math.radians(angle_difference))
+    )
+
+    return alignment
+
+def calculate_lane_relevance(
+    sender_road,
+    sender_lane,
+    ego_road,
+    ego_lane
+):
+
+    # Same lane on the same road
+    if sender_road == ego_road and sender_lane == ego_lane:
+        return 1.0
+
+    # Adjacent lanes on the same road
+    if (
+        sender_road == ego_road
+        and abs(sender_lane - ego_lane) == 1
+    ):
+        return 0.5
+
+    # Different road or non-adjacent lane
+    return 0.0
+
+def compute_ttc_criticality(
+    distance,
+    ttc,
+    closing_speed,
+    heading_alignment,
+    lane_relevance
+):
+
+    # Binary criticality conditions
     is_critical = (
         distance < MAX_CRITICALITY_RANGE
         or ttc < TTC_HORIZON
     )
 
-    # Normalize distance score
-    distance_score = max(
-        0.0,
-        min(1.0, 1.0 - (distance / MAX_CRITICALITY_RANGE))
-    )
-
-    # Normalize TTC score
+    # TTC urgency
     if math.isfinite(ttc):
         ttc_score = max(
             0.0,
@@ -184,7 +220,13 @@ def compute_ttc_criticality(distance, ttc, closing_speed):
     else:
         ttc_score = 0.0
 
-    # Normalize closing speed score
+    # Distance
+    distance_score = max(
+        0.0,
+        min(1.0, 1.0 - (distance / MAX_CRITICALITY_RANGE))
+    )
+
+    # Closing speed
     closing_score = max(
         0.0,
         min(1.0, closing_speed / MAX_CLOSING_SPEED_MPS)
@@ -192,9 +234,11 @@ def compute_ttc_criticality(distance, ttc, closing_speed):
 
     # Composite criticality score
     criticality = (
-        0.50 * ttc_score
-        + 0.30 * distance_score
-        + 0.20 * closing_score
+        0.35 * ttc_score
+        + 0.25 * distance_score
+        + 0.15 * closing_score
+        + 0.15 * heading_alignment
+        + 0.10 * lane_relevance
     )
 
     return is_critical, criticality
@@ -324,9 +368,9 @@ def get_ego_state(ego_id):
 
     speed = traci.vehicle.getSpeed(ego_id)
 
-    angle = math.radians(
-        traci.vehicle.getAngle(ego_id)
-    )
+    heading_deg = traci.vehicle.getAngle(ego_id)
+
+    angle = math.radians(heading_deg)
 
     vx = speed * math.sin(angle)
     vy = speed * math.cos(angle)
@@ -335,7 +379,10 @@ def get_ego_state(ego_id):
         "x": position[0],
         "y": position[1],
         "vx": vx,
-        "vy": vy
+        "vy": vy,
+        "heading": heading_deg,
+        "road_id": traci.vehicle.getRoadID(ego_id),
+        "lane_index": traci.vehicle.getLaneIndex(ego_id)
     }
 
 
@@ -420,7 +467,10 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             pos = traci.vehicle.getPosition(vid)
             speed = traci.vehicle.getSpeed(vid)
-            angle = math.radians(traci.vehicle.getAngle(vid))
+            heading_deg = traci.vehicle.getAngle(vid)
+            angle = math.radians(heading_deg)
+            sender_road = traci.vehicle.getRoadID(vid)
+            sender_lane = traci.vehicle.getLaneIndex(vid)
 
             vx = speed * math.sin(angle)
             vy = speed * math.cos(angle)
@@ -562,10 +612,27 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             # CALCULATE TTC-BASED CRITICALITY
             # -------------------------------------------------
 
+            # Calculate heading alignment
+            heading_alignment = calculate_heading_alignment(
+                sender_heading=heading_deg,
+                ego_heading=ego["heading"]
+            )
+
+            # Calculate lane relevance
+            lane_relevance = calculate_lane_relevance(
+                sender_road=sender_road,
+                sender_lane=sender_lane,
+                ego_road=ego["road_id"],
+                ego_lane=ego["lane_index"]
+            )
+
+            # Calculate composite criticality
             critical, criticality = compute_ttc_criticality(
                 distance=distance,
                 ttc=ttc,
-                closing_speed=closing_speed
+                closing_speed=closing_speed,
+                heading_alignment=heading_alignment,
+                lane_relevance=lane_relevance
             )
 
             # Update the most recently recorded BSM entry.
@@ -576,6 +643,8 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 "cpa_distance": cpa_distance,
                 "critical": critical,
                 "criticality": criticality
+                "heading_alignment": heading_alignment,
+                "lane_relevance": lane_relevance,
             })
 
             # -------------------------------------------------
