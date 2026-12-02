@@ -24,12 +24,10 @@ BSM_RESIDUAL_THRESHOLD = 20.0
 # TTC and criticality configuration
 COLLISION_DISTANCE_M = 2.5
 TTC_HORIZON = 3.0
-MAX_CRITICALITY_RANGE = 60.0
+MAX_CRITICALITY_RANGE = 15.0
 CRITICALITY_THRESHOLD = 0.70
 MAX_CLOSING_SPEED_MPS = 30.0
 TTC_DISCREPANCY_THRESHOLD = 1.0
-HEADING_ALIGNMENT_WGT = 0.15
-LANE_RELEVANCE_WGT = 0.10
 
 
 class SimpleKalmanTracker:
@@ -737,7 +735,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             sum(delays) / len(delays)
             if delays else 0
         )
-    step += 1
+        step += 1
     traci.close()
 
     # Save simulation-step results.
