@@ -1,0 +1,5 @@
+experiment,verify_capacity_k,attack_rate,total_arrivals,total_verified,total_expired,total_critical_arrivals,total_critical_missed,critical_miss_rate_percent,mean_queue_length,max_queue_length,percent_steps_N_greater_K
+01_dense_ecdsa_like,10,0,350515,29787,320481,13476,4281,31.767586821015136,223.61433333333332,272,98.56666666666666
+02_dense_pqc_like,2,0,350515,5988,344272,13476,10375,76.98872068863164,231.63433333333333,280,99.66666666666667
+03_gridlock_attack_pqc_like,2,50,500515,6000,494160,13476,10377,77.00356188780053,331.6166666666667,380,100.0
+04_severe_gridlock_attack_pqc_like,2,150,800515,6000,793960,13476,10377,77.00356188780053,531.5833333333334,580,100.0
