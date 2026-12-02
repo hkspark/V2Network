@@ -677,7 +677,12 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             heapq.heappush(
                 priority_queue,
-                (-criticality, counter, msg)
+                (
+                    0 if critical else 1,
+                    -criticality,
+                    counter,
+                    msg
+                )
             )
 
             counter += 1
@@ -702,7 +707,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         valid_queue = []
 
         while priority_queue:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
             age = now - msg["arrival_time"]
 
             if age > DEADLINE:
@@ -716,14 +721,14 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             else:
                 heapq.heappush(
                     valid_queue,
-                    (score, cnt, msg)
+                    (priority_class, negative_criticality, cnt, msg)
                 )
 
         priority_queue = valid_queue
 
         # Verify up to K messages per simulation step.
         while priority_queue and verified_this_step < verify_capacity_k:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
 
             delay = now - msg["arrival_time"]
 
