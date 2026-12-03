@@ -1,5 +1,0 @@
-experiment,verify_capacity_k,attack_rate,total_arrivals,total_verified,total_expired,total_critical_arrivals,total_critical_missed,critical_miss_rate_percent,mean_queue_length,max_queue_length,percent_steps_N_greater_K,total_forged_bsms,forged_bsms_detected,forged_detection_rate_percent,false_alarms,total_legitimate_bsms,false_alarm_rate_percent,true_positives,false_positives,true_negatives,false_negatives
-01_dense_ecdsa_like_kalman,10,0,349984,29777,319969,0,0,0,295.16094164304656,402,90.6472867331078,0,0,0.0,0,349984,0.0,0,0,349984,0
-02_dense_pqc_like_kalman,2,0,349984,5986,343744,0,0,0,310.99129960226753,418,97.43559705586541,0,0,0.0,0,349984,0.0,0,0,349984,0
-03_gridlock_attack_pqc_like_kalman,2,50,184126,5306,178666,0,0,0,169.99837135411906,270,82.09289567523086,143780,143780,100.0,22078,206204,10.706872805571182,143780,22078,184126,0
-04_severe_gridlock_attack_pqc_like_kalman,2,150,1,1,0,0,0,0,0.0,0,0.0,349983,349983,100.0,0,1,0.0,349983,0,1,0
