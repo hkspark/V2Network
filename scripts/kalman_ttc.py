@@ -555,6 +555,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                         classification = "true_negative"
 
                 # Record individual BSM evaluation.
+                """
                 message_logs.append({
                     "time": now,
                     "sender": vid,
@@ -571,7 +572,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "criticality": criticality,
                     "classification": classification
                 })
-
+                """
 
                 # Reject suspicious BSMs before queue insertion.
                 if detected:
@@ -771,9 +772,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     df.to_csv(out_file, index=False)
 
     # Save individual BSM results.
-    message_df = pd.DataFrame(message_logs)
-    message_file = RESULTS / f"{name}kalman_ttc_messages.csv"
-    message_df.to_csv(message_file, index=False)
+    # message_df = pd.DataFrame(message_logs)
+    # message_file = RESULTS / f"{name}kalman_ttc_messages.csv"
+    # message_df.to_csv(message_file, index=False)
 
     critical_miss_rate = (
         total_critical_missed / total_critical_arrivals
