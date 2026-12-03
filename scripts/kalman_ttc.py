@@ -99,12 +99,12 @@ class SimpleKalmanTracker:
 
         return self.x.copy()
 
-    def update(self, meas_x, meas_y, meas_vx, meas_vy):
+    
+    def evaluate(self, meas_x, meas_y, meas_vx, meas_vy):
         """
-        Predict, calculate innovation and NIS, then update only
-        if the measurement passes the statistical gate.
+        Evaluate a BSM against the already-predicted state.
+        Does not perform another prediction or update the track.
         """
-        predicted_state = self.predict()
 
         z = np.array([
             meas_x,
@@ -115,11 +115,10 @@ class SimpleKalmanTracker:
 
         H = np.eye(4)
 
-        innovation = z - (H @ predicted_state)
+        innovation = z - (H @ self.x)
 
         S = H @ self.P @ H.T + self.R
 
-        # NIS: innovation.T * inverse(S) * innovation
         nis = float(
             innovation.T @ np.linalg.solve(S, innovation)
         )
@@ -128,36 +127,56 @@ class SimpleKalmanTracker:
             np.linalg.norm(innovation[:2])
         )
 
-        # 4 degrees of freedom, approximately 99% confidence
         nis_threshold = 13.2767
 
-        # Reject BSMs when position innovation exceeds 20 meters.
-        # 4 degrees of freedom, approximately 99% confidence
-        # Reject BSMs based on position residual or statistical inconsistency.
-        suspicious = (
+        residual_flag = (
             position_residual > BSM_RESIDUAL_THRESHOLD
-            or nis > nis_threshold
         )
 
-        if not suspicious:
-            K = self.P @ H.T @ np.linalg.inv(S)
+        nis_flag = nis > nis_threshold
 
-            self.x = predicted_state + K @ innovation
-
-            I = np.eye(4)
-
-            self.P = (
-                (I - K @ H) @ self.P @ (I - K @ H).T
-                + K @ self.R @ K.T
-            )
+        suspicious = residual_flag or nis_flag
 
         return {
             "nis": nis,
-            "threshold": BSM_RESIDUAL_THRESHOLD,
+            "nis_threshold": nis_threshold,
             "position_residual": position_residual,
+            "residual_flag": residual_flag,
+            "nis_flag": nis_flag,
             "suspicious": suspicious,
+            "innovation": innovation,
+            "S": S,
+            "H": H,
             "state": self.x.copy()
         }
+
+
+    def correct(self, result):
+        """
+        Apply one accepted BSM measurement to the predicted state.
+        Call this at most once per sender per simulation step.
+        """
+
+        if result["suspicious"]:
+            return self.x.copy()
+
+        H = result["H"]
+        innovation = result["innovation"]
+        S = result["S"]
+
+        K = self.P @ H.T @ np.linalg.inv(S)
+
+        self.x = self.x + K @ innovation
+
+        I = np.eye(4)
+
+        self.P = (
+            (I - K @ H) @ self.P @ (I - K @ H).T
+            + K @ self.R @ K.T
+        )
+
+        return self.x.copy()
+
     
 def calculate_heading_alignment(sender_heading, ego_heading):
 
@@ -457,6 +476,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 for i in range(attack_count)
             }
 
+
         # Process each sender's BSM.
         for vid in veh_ids:
             if vid == ego_id:
@@ -514,11 +534,15 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "message_type": "forged"
                 })
 
+            tracker = trackers[vid]
+            predicted_state = tracker.predict()
+            evaluated_messages = []
+
             # Evaluate the reported BSM using the Kalman tracker.
             for bsm in bsm_messages:
                 is_forged = bsm["fake"]
 
-                result = trackers[vid].update(
+                result = trackers[vid].evaluate(
                     bsm["x"],
                     bsm["y"],
                     bsm["vx"],
@@ -555,7 +579,59 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                         classification = "true_negative"
 
                 # Record individual BSM evaluation.
-                """
+                log_index = len(message_logs)
+
+                message_logs.append({
+                    "time": now,
+                    "sender": vid,
+                    "fake": is_forged,
+                    "classification": classification,
+                    "nis": nis,
+                    "nis_threshold": result["nis_threshold"],
+                    "residual": residual,
+                    "detected": detected,
+                    "ttc": None,
+                    "distance": None,
+                    "closing_speed": None,
+                    "cpa_distance": None,
+                    "critical": None,
+                    "criticality": None
+                })
+
+                evaluated_messages.append({
+                    "bsm": bsm,
+                    "result": result,
+                    "log_index": log_index
+                })
+
+                if detected:
+                    arrivals_this_step += 1
+                    total_arrivals += 1
+                    continue
+
+            accepted = next(
+            (
+                item for item in evaluated_messages
+                if not item["result"]["suspicious"]
+            ),
+                None
+            )
+
+            if accepted is None:
+                continue
+
+            # Update the Kalman filter only once.
+            tracker.correct(accepted["result"])
+
+            # Use the corrected state for criticality calculations.
+            filtered_state = tracker.x.copy()
+
+            # Remember which BSM was accepted.
+            accepted_bsm = accepted["bsm"]
+            accepted_log_index = accepted["log_index"]
+
+
+            """
                 message_logs.append({
                     "time": now,
                     "sender": vid,
@@ -572,13 +648,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "criticality": criticality,
                     "classification": classification
                 })
-                """
+            """
 
                 # Reject suspicious BSMs before queue insertion.
-                if detected:
-                    arrivals_this_step += 1
-                    total_arrivals += 1
-                    continue
 
                 # Calculate pure Kalman verification priority.
                 # -------------------------------------------------
@@ -586,112 +658,110 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 # -------------------------------------------------
 
             # Use the Kalman-filtered sender state.
-                filtered_state = result["state"]
+            filtered_state = result["state"]
 
-                ttc_result = calculate_ttc(
-                    sender_x=filtered_state[0],
-                    sender_y=filtered_state[1],
-                    sender_vx=filtered_state[2],
-                    sender_vy=filtered_state[3],
-                    ego_x=ego["x"],
-                    ego_y=ego["y"],
-                    ego_vx=ego["vx"],
-                    ego_vy=ego["vy"]
-                )
+            ttc_result = calculate_ttc(
+                sender_x=filtered_state[0],
+                sender_y=filtered_state[1],
+                sender_vx=filtered_state[2],
+                sender_vy=filtered_state[3],
+                ego_x=ego["x"],
+                ego_y=ego["y"],
+                ego_vx=ego["vx"],
+                ego_vy=ego["vy"]
+            )
 
-                ttc = ttc_result["ttc"]
-                distance = ttc_result["distance"]
-                closing_speed = ttc_result["closing_speed"]
-                cpa_distance = ttc_result["cpa_distance"]
+            ttc = ttc_result["ttc"]
+            distance = ttc_result["distance"]
+            closing_speed = ttc_result["closing_speed"]
+            cpa_distance = ttc_result["cpa_distance"]
 
                 # -------------------------------------------------
                 # CALCULATE TTC-BASED CRITICALITY
                 # -------------------------------------------------
 
                 # Calculate heading alignment
-                heading_alignment = calculate_heading_alignment(
-                    sender_heading=heading_deg,
-                    ego_heading=ego["heading"]
-                )
+            heading_alignment = calculate_heading_alignment(
+                sender_heading=heading_deg,
+                ego_heading=ego["heading"]
+            )
 
-                # Calculate lane relevance
-                lane_relevance = calculate_lane_relevance(
-                    sender_road=sender_road,
-                    sender_lane=sender_lane,
-                    ego_road=ego["road_id"],
-                    ego_lane=ego["lane_index"]
-                )
+            # Calculate lane relevance
+            lane_relevance = calculate_lane_relevance(
+                sender_road=sender_road,
+                sender_lane=sender_lane,
+                ego_road=ego["road_id"],
+                ego_lane=ego["lane_index"]
+            )
 
-                # Calculate composite criticality
-                critical, criticality = compute_ttc_criticality(
-                    distance=distance,
-                    ttc=ttc,
-                    closing_speed=closing_speed,
-                    heading_alignment=heading_alignment,
-                    lane_relevance=lane_relevance
-                )
+            # Calculate composite criticality
+            critical, criticality = compute_ttc_criticality(
+                distance=distance,
+                ttc=ttc,
+                closing_speed=closing_speed,
+                heading_alignment=heading_alignment,
+                lane_relevance=lane_relevance
+            )
+            message_logs[accepted_log_index].update({
+                "ttc": ttc,
+                "distance": distance,
+                "closing_speed": closing_speed,
+                "cpa_distance": cpa_distance,
+                "critical": critical,
+                "criticality": criticality,
+                "heading_alignment": heading_alignment,
+                "lane_relevance": lane_relevance
+            })
 
-                # Update the most recently recorded BSM entry.
-                """
-                message_logs[-1].update({
-                    "ttc": ttc,
-                    "distance": distance,
-                    "closing_speed": closing_speed,
-                    "cpa_distance": cpa_distance,
-                    "critical": critical,
-                    "criticality": criticality,
-                    "heading_alignment": heading_alignment,
-                    "lane_relevance": lane_relevance,
-                })
-                """
+            result = accepted["result"]
 
                 # -------------------------------------------------
                 # CREATE BSM MESSAGE
                 # -------------------------------------------------
 
-                msg = {
-                    "arrival_time": now,
-                    "sender": vid,
-                    "critical": critical,
-                    "fake": is_forged,
+            msg = {
+                "arrival_time": now,
+                "sender": vid,
+                "critical": critical,
+                "fake": accepted_bsm["fake"],
 
-                    # Kalman metrics
-                    "residual": residual,
-                    "nis": nis,
+                # Kalman metrics
+                "residual": result["position_residual"],
+                "nis": result["nis"],
 
-                    # TTC metrics
-                    "ttc": ttc,
-                    "distance": distance,
-                    "closing_speed": closing_speed,
-                    "cpa_distance": cpa_distance,
+                # TTC metrics
+                "ttc": ttc,
+                "distance": distance,
+                "closing_speed": closing_speed,
+                "cpa_distance": cpa_distance,
 
-                    # Criticality
-                    "criticality": criticality,
+                # Criticality
+                "criticality": criticality,
 
-                    "detected": detected
-                }
+                "detected": detected
+            }
 
 
                 # Negative score makes the highest criticality
                 # the first message removed from the min-heap.
 
-                heapq.heappush(
-                    priority_queue,
-                    (
-                        0 if critical else 1,
-                        -criticality,
-                        counter,
-                        msg
-                    )
+            heapq.heappush(
+                priority_queue,
+                (
+                    0 if critical else 1,
+                    -criticality,
+                    counter,
+                    msg
                 )
+            )
 
-                counter += 1
-                arrivals_this_step += 1
-                total_arrivals += 1
+            counter += 1
+            arrivals_this_step += 1
+            total_arrivals += 1
 
-                if critical:
-                    critical_arrivals_this_step += 1
-                    total_critical_arrivals += 1
+            if critical:
+                critical_arrivals_this_step += 1
+                total_critical_arrivals += 1
 
             
 
