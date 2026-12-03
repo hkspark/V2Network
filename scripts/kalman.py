@@ -149,14 +149,19 @@ class SimpleKalmanTracker:
                 (I - K @ H) @ self.P @ (I - K @ H).T
                 + K @ self.R @ K.T
             )
-
-        return {
-            "nis": nis,
-            "threshold": BSM_RESIDUAL_THRESHOLD,
-            "position_residual": position_residual,
-            "suspicious": suspicious,
-            "state": self.x.copy()
-        }
+            return {
+                "nis": nis,
+                "threshold": BSM_RESIDUAL_THRESHOLD,
+                "position_residual": position_residual,
+                "suspicious": suspicious,
+                "state": self.x.copy()
+            }
+        else:
+            return {
+                "nis": nis,
+                "position_residual": position_residual,
+                "suspicious": True
+            }
 
 
 def compute_kalman_priority(residual, nis):
@@ -247,47 +252,38 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             }
 
         # Process each sender's BSM.
+        
+        # Process each sender's BSM.
         for vid in veh_ids:
             if vid == ego_id:
                 continue
 
+            # Get the actual vehicle state from SUMO.
             pos = traci.vehicle.getPosition(vid)
             speed = traci.vehicle.getSpeed(vid)
             angle = math.radians(traci.vehicle.getAngle(vid))
 
-            vx = speed * math.sin(angle)
-            vy = speed * math.cos(angle)
+            actual_x = pos[0]
+            actual_y = pos[1]
+            actual_vx = speed * math.sin(angle)
+            actual_vy = speed * math.cos(angle)
 
-            # Copy actual state into reported BSM values.
-            reported_x = pos[0]
-            reported_y = pos[1]
-            reported_vx = vx
-            reported_vy = vy
-
-            is_forged = vid in attacked_ids
-
-            # Apply simulated forgery.
-            if is_forged:
-                reported_x += 30.0
-                reported_y += 25.0
-                reported_vx += 8.0
-                reported_vy -= 6.0
-
-            # Initialize tracker using the actual vehicle state.
-            # First observation cannot be evaluated yet.
+            # Initialize the sender's Kalman tracker.
+            # The first observation is legitimate and establishes the baseline.
             if vid not in trackers:
                 trackers[vid] = SimpleKalmanTracker(
-                    pos[0],
-                    pos[1],
-                    vx,
-                    vy,
+                    actual_x,
+                    actual_y,
+                    actual_vx,
+                    actual_vy,
                     dt=STEP_LENGTH
                 )
 
                 message_logs.append({
                     "time": now,
                     "sender": vid,
-                    "fake": is_forged,
+                    "fake": False,
+                    "message_type": "legitimate",
                     "classification": "not_evaluated",
                     "nis": None,
                     "residual": None,
@@ -296,86 +292,119 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
                 continue
 
-            # Evaluate the reported BSM using the Kalman tracker.
-            result = trackers[vid].update(
-                reported_x,
-                reported_y,
-                reported_vx,
-                reported_vy
-            )
-
-            nis = result["nis"]
-            residual = result["position_residual"]
-            detected = result["suspicious"]
-
-            # Update classification counters.
-            if is_forged:
-                total_forged_bsms += 1
-
-                if detected:
-                    true_positives += 1
-                    total_forged_bsms_detected += 1
-                    forged_detected_this_step += 1
-                    classification = "true_positive"
-                else:
-                    false_negatives += 1
-                    classification = "false_negative"
-
-            else:
-                total_legitimate_bsms += 1
-
-                if detected:
-                    false_positives += 1
-                    total_false_alarms += 1
-                    false_alarms_this_step += 1
-                    classification = "false_positive"
-                else:
-                    true_negatives += 1
-                    classification = "true_negative"
-
-            # Record individual BSM evaluation.
-            message_logs.append({
-                "time": now,
+            # Start with the legitimate BSM.
+            bsm_messages = [{
                 "sender": vid,
-                "fake": is_forged,
-                "classification": classification,
-                "nis": nis,
-                "residual": residual,
-                "detected": detected
-            })
+                "timestamp": now,
+                "x": actual_x,
+                "y": actual_y,
+                "vx": actual_vx,
+                "vy": actual_vy,
+                "fake": False,
+                "message_type": "legitimate"
+            }]
 
-            # Reject suspicious BSMs before queue insertion.
-            if detected:
-                continue
+            # Add an additional forged BSM without replacing the legitimate one.
+            if vid in attacked_ids:
+                bsm_messages.append({
+                    "sender": vid,
+                    "timestamp": now,
+                    "x": actual_x + 30.0,
+                    "y": actual_y + 25.0,
+                    "vx": actual_vx + 8.0,
+                    "vy": actual_vy - 6.0,
+                    "fake": True,
+                    "message_type": "forged"
+                })
 
-            # Calculate pure Kalman verification priority.
-            critical, priority_score = compute_kalman_priority(
-                residual,
-                nis
-            )
+            # Evaluate each BSM independently.
+            # Legitimate message is processed before the forged message.
+            for bsm in bsm_messages:
 
-            msg = {
-                "arrival_time": now,
-                "sender": vid,
-                "critical": critical,
-                "fake": is_forged,
-                "residual": residual,
-                "nis": nis,
-                "detected": detected
-            }
+                is_forged = bsm["fake"]
 
-            heapq.heappush(
-                priority_queue,
-                (priority_score, counter, msg)
-            )
+                result = trackers[vid].update(
+                    bsm["x"],
+                    bsm["y"],
+                    bsm["vx"],
+                    bsm["vy"]
+                )
 
-            counter += 1
-            arrivals_this_step += 1
-            total_arrivals += 1
+                nis = result["nis"]
+                residual = result["position_residual"]
+                detected = result["suspicious"]
 
-            if critical:
-                critical_arrivals_this_step += 1
-                total_critical_arrivals += 1
+                # Update detection counters.
+                if is_forged:
+                    total_forged_bsms += 1
+
+                    if detected:
+                        true_positives += 1
+                        total_forged_bsms_detected += 1
+                        forged_detected_this_step += 1
+                        classification = "true_positive"
+                    else:
+                        false_negatives += 1
+                        classification = "false_negative"
+
+                else:
+                    total_legitimate_bsms += 1
+
+                    if detected:
+                        false_positives += 1
+                        total_false_alarms += 1
+                        false_alarms_this_step += 1
+                        classification = "false_positive"
+                    else:
+                        true_negatives += 1
+                        classification = "true_negative"
+
+                # Log every individual BSM.
+                message_logs.append({
+                    "time": now,
+                    "sender": vid,
+                    "fake": is_forged,
+                    "message_type": bsm["message_type"],
+                    "classification": classification,
+                    "nis": nis,
+                    "residual": residual,
+                    "detected": detected
+                })
+
+                # Reject suspicious messages before queue insertion.
+                if detected:
+                    continue
+
+                # Calculate verification priority.
+                critical, priority_score = compute_kalman_priority(
+                    residual,
+                    nis
+                )
+
+                msg = {
+                    "arrival_time": now,
+                    "sender": vid,
+                    "critical": critical,
+                    "fake": is_forged,
+                    "message_type": bsm["message_type"],
+                    "residual": residual,
+                    "nis": nis,
+                    "detected": detected
+                }
+
+                heapq.heappush(
+                    priority_queue,
+                    (priority_score, counter, msg)
+                )
+
+                counter += 1
+                arrivals_this_step += 1
+                total_arrivals += 1
+
+                if critical:
+                    critical_arrivals_this_step += 1
+                    total_critical_arrivals += 1
+
 
         # -------------------------------------------------
         # Queue processing happens ONCE per simulation step.
