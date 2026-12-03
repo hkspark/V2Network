@@ -170,7 +170,7 @@ def compute_kalman_priority(residual, nis):
     Lower score = higher priority in the min-heap.
     """
     # Flag as critical if position residual exceeds threshold (or NIS > 95% chi-square)
-    is_crit = residual > BSM_RESIDUAL_THRESHOLD
+    is_crit = residual < 5
 
     # Pure Kalman score based on innovation residual and NIS
     risk_score = (residual * 10.0) + nis
@@ -200,8 +200,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
     total_verified = 0
     total_expired = 0
-    total_critical_arrivals = 0
-    total_critical_missed = 0
     total_arrivals = 0
     counter = 0
     step = 0
@@ -228,7 +226,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         ego_id = veh_ids[0]
 
         arrivals_this_step = 0
-        critical_arrivals_this_step = 0
         forged_detected_this_step = 0
         false_alarms_this_step = 0
 
@@ -283,7 +280,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "time": now,
                     "sender": vid,
                     "fake": False,
-                    "message_type": "legitimate",
                     "classification": "not_evaluated",
                     "nis": None,
                     "residual": None,
@@ -376,15 +372,16 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     continue
 
                 # Calculate verification priority.
+                """
                 critical, priority_score = compute_kalman_priority(
                     residual,
                     nis
                 )
+                """
 
                 msg = {
                     "arrival_time": now,
                     "sender": vid,
-                    "critical": critical,
                     "fake": is_forged,
                     "message_type": bsm["message_type"],
                     "residual": residual,
@@ -394,18 +391,12 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
                 heapq.heappush(
                     priority_queue,
-                    (priority_score, counter, msg)
+                    (counter, msg)
                 )
 
                 counter += 1
                 arrivals_this_step += 1
                 total_arrivals += 1
-
-                if critical:
-                    critical_arrivals_this_step += 1
-                    total_critical_arrivals += 1
-
-
         # -------------------------------------------------
         # Queue processing happens ONCE per simulation step.
         # It must remain outside the vehicle-processing loop.
@@ -413,35 +404,29 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
         verified_this_step = 0
         expired_this_step = 0
-        critical_missed_this_step = 0
         delays = []
 
         # Remove expired messages.
         valid_queue = []
 
         while priority_queue:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            cnt, msg = heapq.heappop(priority_queue)
             age = now - msg["arrival_time"]
 
             if age > DEADLINE:
                 total_expired += 1
                 expired_this_step += 1
-
-                if msg["critical"]:
-                    total_critical_missed += 1
-                    critical_missed_this_step += 1
-
             else:
                 heapq.heappush(
                     valid_queue,
-                    (score, cnt, msg)
+                    (cnt, msg)
                 )
 
         priority_queue = valid_queue
 
         # Verify up to K messages per simulation step.
         while priority_queue and verified_this_step < verify_capacity_k:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            cnt, msg = heapq.heappop(priority_queue)
 
             delay = now - msg["arrival_time"]
 
@@ -464,8 +449,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             "verified": verified_this_step,
             "expired": expired_this_step,
             "queue_length": len(priority_queue),
-            "critical_arrivals": critical_arrivals_this_step,
-            "critical_missed": critical_missed_this_step,
             "mean_delay": mean_delay,
             "n_greater_than_k": arrivals_this_step > verify_capacity_k,
             "forged_bsms_detected": forged_detected_this_step,
@@ -485,12 +468,13 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     message_file = RESULTS / f"{name}_messages.csv"
     message_df.to_csv(message_file, index=False)
 
+    """
     critical_miss_rate = (
         total_critical_missed / total_critical_arrivals
         if total_critical_arrivals > 0
         else 0
     )
-
+    """
     summary = {
         "experiment": f"{name}_kalman",
         "verify_capacity_k": verify_capacity_k,
@@ -498,9 +482,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         "total_arrivals": total_arrivals,
         "total_verified": total_verified,
         "total_expired": total_expired,
-        "total_critical_arrivals": total_critical_arrivals,
-        "total_critical_missed": total_critical_missed,
-        "critical_miss_rate_percent": critical_miss_rate * 100,
+        #"total_critical_arrivals": total_critical_arrivals,
+        #"total_critical_missed": total_critical_missed,
+        #"critical_miss_rate_percent": critical_miss_rate * 100,
         "mean_queue_length": df["queue_length"].mean(),
         "max_queue_length": df["queue_length"].max(),
         "percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100,
