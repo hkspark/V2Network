@@ -164,6 +164,19 @@ class SimpleKalmanTracker:
             }
 
 
+def is_critical(ego_state, sender_state):
+    ego_x, ego_y, ego_speed = ego_state
+    x, y, speed = sender_state
+
+    #distance = abs(x - ego_x)
+    #changed distance to accurately measure using x and y cordinates
+    distance = math.hypot(x - ego_x, y - ego_y)
+    relative_speed = max(speed - ego_speed, 0.1)
+    ttc = distance / relative_speed
+
+    return distance < 60 or ttc < 3.0
+
+
 def compute_kalman_priority(residual, nis):
     """
     Pure Kalman-based priority without TTC or kinematic distance.
@@ -201,6 +214,8 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     total_verified = 0
     total_expired = 0
     total_arrivals = 0
+    total_critical_arrivals = 0
+    total_critical_missed = 0
     counter = 0
     step = 0
 
@@ -228,6 +243,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         arrivals_this_step = 0
         forged_detected_this_step = 0
         false_alarms_this_step = 0
+        critical_arrivals_this_step = 0
 
         # Select existing senders to spoof.
         # Do not attack during the first step; trackers need an initial observation.
@@ -253,17 +269,27 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         # Process each sender's BSM.
         for vid in veh_ids:
             if vid == ego_id:
+                ego_pos = traci.vehicle.getPosition(ego_id)
+                ego_speed = traci.vehicle.getSpeed(ego_id)
+                ego_state = (ego_pos[0], ego_pos[1], ego_speed)
                 continue
 
             # Get the actual vehicle state from SUMO.
             pos = traci.vehicle.getPosition(vid)
             speed = traci.vehicle.getSpeed(vid)
             angle = math.radians(traci.vehicle.getAngle(vid))
+            sender_state = (pos[0], pos[1], speed)
 
             actual_x = pos[0]
             actual_y = pos[1]
             actual_vx = speed * math.sin(angle)
             actual_vy = speed * math.cos(angle)
+            
+            critical = is_critical(ego_state, sender_state)
+
+            if critical:
+                critical_arrivals_this_step+=1
+                total_critical_arrivals+=1
 
             # Initialize the sender's Kalman tracker.
             # The first observation is legitimate and establishes the baseline.
@@ -280,6 +306,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "time": now,
                     "sender": vid,
                     "fake": False,
+                    "critical": critical,
                     "classification": "not_evaluated",
                     "nis": None,
                     "residual": None,
@@ -360,6 +387,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "time": now,
                     "sender": vid,
                     "fake": is_forged,
+                    "critical": critical,
                     "message_type": bsm["message_type"],
                     "classification": classification,
                     "nis": nis,
@@ -383,6 +411,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "arrival_time": now,
                     "sender": vid,
                     "fake": is_forged,
+                    "critical": critical,
                     "message_type": bsm["message_type"],
                     "residual": residual,
                     "nis": nis,
@@ -404,6 +433,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
         verified_this_step = 0
         expired_this_step = 0
+        critical_missed_this_step = 0
         delays = []
 
         # Remove expired messages.
@@ -416,6 +446,10 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             if age > DEADLINE:
                 total_expired += 1
                 expired_this_step += 1
+
+                if msg["critical"]:
+                    total_critical_missed+=1
+                    critical_missed_this_step+=1
             else:
                 heapq.heappush(
                     valid_queue,
@@ -447,6 +481,8 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             "verify_capacity_k": verify_capacity_k,
             "attack_rate": attack_rate,
             "verified": verified_this_step,
+            "critical_arrivals": critical_arrivals_this_step,
+            "critical_missed": critical_missed_this_step,
             "expired": expired_this_step,
             "queue_length": len(priority_queue),
             "mean_delay": mean_delay,
@@ -468,13 +504,13 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     message_file = RESULTS / f"{name}_messages.csv"
     message_df.to_csv(message_file, index=False)
 
-    """
+
     critical_miss_rate = (
         total_critical_missed / total_critical_arrivals
         if total_critical_arrivals > 0
         else 0
     )
-    """
+    
     summary = {
         "experiment": f"{name}_kalman",
         "verify_capacity_k": verify_capacity_k,
@@ -482,9 +518,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         "total_arrivals": total_arrivals,
         "total_verified": total_verified,
         "total_expired": total_expired,
-        #"total_critical_arrivals": total_critical_arrivals,
-        #"total_critical_missed": total_critical_missed,
-        #"critical_miss_rate_percent": critical_miss_rate * 100,
+        "total_critical_arrivals": total_critical_arrivals,
+        "total_critical_missed": total_critical_missed,
+        "critical_miss_rate_percent": critical_miss_rate * 100,
         "mean_queue_length": df["queue_length"].mean(),
         "max_queue_length": df["queue_length"].max(),
         "percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100,
