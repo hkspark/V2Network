@@ -146,7 +146,6 @@ class SimpleKalmanTracker:
 
             I = np.eye(4)
 
-            # Joseph form covariance update for numerical stability
             self.P = (
                 (I - K @ H) @ self.P @ (I - K @ H).T
                 + K @ self.R @ K.T
@@ -479,15 +478,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             reported_vx = vx
             reported_vy = vy
 
-            is_forged = vid in attacked_ids
-
-            # Apply simulated forgery.
-            if is_forged:
-                reported_x += 30.0
-                reported_y += 25.0
-                reported_vx += 8.0
-                reported_vy -= 6.0
-
             # Initialize tracker using the actual vehicle state.
             # First observation cannot be evaluated yet.
             if vid not in trackers:
@@ -498,32 +488,42 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     vy,
                     dt=STEP_LENGTH
                 )
-
-                message_logs.append({
-                    "time": now,
-                    "sender": vid,
-                    "fake": is_forged,
-                    "classification": "not_evaluated",
-                    "nis": None,
-                    "residual": None,
-                    "detected": None,
-                    "ttc": None,
-                    "distance": None,
-                    "closing_speed": None,
-                    "cpa_distance": None,
-                    "critical": None,
-                    "criticality": None
-                })
-
+                
                 continue
 
+            bsm_messages = [{
+                "sender": vid,
+                "timestamp": now,
+                "x": reported_x,
+                "y": reported_y,
+                "vx": reported_vx,
+                "vy": reported_vy,
+                "fake": False
+            }]
+
+            # Apply simulated forgery.
+            if vid in attacked_ids:
+                bsm_messages.append({
+                    "sender": vid,
+                    "timestamp": now,
+                    "x": reported_x + 30.0,
+                    "y": reported_y + 25.0,
+                    "vx": reported_vx + 8.0,
+                    "vy": reported_vy - 6.0,
+                    "fake": True,
+                    "message_type": "forged"
+                })
+
             # Evaluate the reported BSM using the Kalman tracker.
-            result = trackers[vid].update(
-                reported_x,
-                reported_y,
-                reported_vx,
-                reported_vy
-            )
+            for bsm in bsm_messages:
+                is_forged = bsm["fake"]
+
+                result = trackers[vid].update(
+                    bsm["x"],
+                    bsm["y"],
+                    bsm["vx"],
+                    bsm["vy"]
+                )
 
             nis = result["nis"]
             residual = result["position_residual"]
@@ -555,6 +555,23 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     classification = "true_negative"
 
             # Record individual BSM evaluation.
+            message_logs.append({
+                "time": now,
+                "sender": vid,
+                "fake": is_forged,
+                "classification": "not_evaluated",
+                "nis": nis,
+                "residual": residual,
+                "detected": detected,
+                "ttc": ttc,
+                "distance": distance,
+                "closing_speed": closing_speed,
+                "cpa_distance": cpa_distance,
+                "critical": critical,
+                "criticality": criticality,
+                "classification": classification
+            })
+
             # Record one row per simulation step.
             logs.append({
                 "time": now,
@@ -634,6 +651,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             )
 
             # Update the most recently recorded BSM entry.
+            """
             message_logs[-1].update({
                 "ttc": ttc,
                 "distance": distance,
@@ -644,6 +662,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 "heading_alignment": heading_alignment,
                 "lane_relevance": lane_relevance,
             })
+            """
 
             # -------------------------------------------------
             # CREATE BSM MESSAGE
@@ -745,12 +764,12 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
     # Save simulation-step results.
     df = pd.DataFrame(logs)
-    out_file = RESULTS / f"{name}_kalman.csv"
+    out_file = RESULTS / f"{name}_kalman_ttc.csv"
     df.to_csv(out_file, index=False)
 
     # Save individual BSM results.
     message_df = pd.DataFrame(message_logs)
-    message_file = RESULTS / f"{name}_messages.csv"
+    message_file = RESULTS / f"{name}kalman_ttc_messages.csv"
     message_df.to_csv(message_file, index=False)
 
     critical_miss_rate = (
@@ -769,9 +788,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         "total_critical_arrivals": total_critical_arrivals,
         "total_critical_missed": total_critical_missed,
         "critical_miss_rate_percent": critical_miss_rate * 100,
-        "mean_queue_length": df["queue_length"].mean(),
-        "max_queue_length": df["queue_length"].max(),
-        "percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100,
+        #"mean_queue_length": df["queue_length"].mean(),
+        #"max_queue_length": df["queue_length"].max(),
+        #"percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100,
         "total_forged_bsms": total_forged_bsms,
         "forged_bsms_detected": total_forged_bsms_detected,
         "forged_detection_rate_percent": (
@@ -830,7 +849,7 @@ def main():
         print(summary)
 
     summary_df = pd.DataFrame(summaries)
-    summary_df.to_csv(RESULTS / "kalman_summary.csv", index=False)
+    summary_df.to_csv(RESULTS / "kalman_ttc_summary.csv", index=False)
 
     print("\nKalman experiments finished. Results saved in results/")
 
