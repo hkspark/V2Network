@@ -397,6 +397,8 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
                 # Reject suspicious messages before queue insertion.
                 if detected:
+                    arrivals_this_step += 1
+                    total_arrivals += 1
                     continue
 
                 # Calculate verification priority.
