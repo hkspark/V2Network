@@ -242,8 +242,8 @@ def main():
             "attack_rate": 150
         }
     ]
-    #Will run the simulation as many times as SIM_RUNS
-    SIM_RUNS = 5
+    #Will run the simulation as many times as SIM_RUNS, set to 1 because ttc will filter the same each time
+    SIM_RUNS = 1
     summaries = []
 
     for exp in experiments:
