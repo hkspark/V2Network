@@ -23,8 +23,8 @@ SIM_END = 300.0
 BSM_RESIDUAL_THRESHOLD = 20.0
 # TTC and criticality configuration
 COLLISION_DISTANCE_M = 2.5
-TTC_HORIZON = 5.0
-MAX_CRITICALITY_RANGE = 300.0
+TTC_HORIZON = 3.0
+MAX_CRITICALITY_RANGE = 15.0
 CRITICALITY_THRESHOLD = 0.70
 MAX_CLOSING_SPEED_MPS = 30.0
 TTC_DISCREPANCY_THRESHOLD = 1.0
@@ -159,79 +159,84 @@ class SimpleKalmanTracker:
             "suspicious": suspicious,
             "state": self.x.copy()
         }
+    
+def calculate_heading_alignment(sender_heading, ego_heading):
 
+    angle_difference = abs(sender_heading - ego_heading) % 360
+
+    if angle_difference > 180:
+        angle_difference = 360 - angle_difference
+
+    alignment = max(
+        0.0,
+        math.cos(math.radians(angle_difference))
+    )
+
+    return alignment
+
+def calculate_lane_relevance(
+    sender_road,
+    sender_lane,
+    ego_road,
+    ego_lane
+):
+
+    # Same lane on the same road
+    if sender_road == ego_road and sender_lane == ego_lane:
+        return 1.0
+
+    # Adjacent lanes on the same road
+    if (
+        sender_road == ego_road
+        and abs(sender_lane - ego_lane) == 1
+    ):
+        return 0.5
+
+    # Different road or non-adjacent lane
+    return 0.0
 
 def compute_ttc_criticality(
     distance,
     ttc,
-    closing_speed
+    closing_speed,
+    heading_alignment,
+    lane_relevance
 ):
-    """
-    Calculate a composite TTC-based criticality score.
 
-    Score range: 0.0 to 1.0
+    # Binary criticality conditions
+    is_critical = (
+        distance < MAX_CRITICALITY_RANGE
+        or ttc < TTC_HORIZON
+    )
 
-    Components:
-        TTC urgency:       50%
-        Distance:          30%
-        Closing speed:     20%
-
-    Higher score = higher verification priority.
-    """
-
-    # -------------------------------------------------
-    # TTC urgency score
-    # -------------------------------------------------
-
+    # TTC urgency
     if math.isfinite(ttc):
-
         ttc_score = max(
             0.0,
-            min(
-                1.0,
-                1.0 - (ttc / TTC_HORIZON)
-            )
+            min(1.0, 1.0 - (ttc / TTC_HORIZON))
         )
-
     else:
         ttc_score = 0.0
 
-    # -------------------------------------------------
-    # Distance score
-    # -------------------------------------------------
-
+    # Distance
     distance_score = max(
         0.0,
-        min(
-            1.0,
-            1.0 - (distance / MAX_CRITICALITY_RANGE)
-        )
+        min(1.0, 1.0 - (distance / MAX_CRITICALITY_RANGE))
     )
 
-    # -------------------------------------------------
-    # Closing speed score
-    # -------------------------------------------------
-
+    # Closing speed
     closing_score = max(
         0.0,
-        min(
-            1.0,
-            closing_speed / MAX_CLOSING_SPEED_MPS
-        )
+        min(1.0, closing_speed / MAX_CLOSING_SPEED_MPS)
     )
 
-    # -------------------------------------------------
     # Composite criticality score
-    # -------------------------------------------------
-
     criticality = (
-        0.50 * ttc_score
-        + 0.30 * distance_score
-        + 0.20 * closing_score
-    )
-
-    is_critical = (
-        criticality >= CRITICALITY_THRESHOLD
+        0.35 * ttc_score
+        + 0.25 * distance_score
+        + 0.15 * closing_score
+        + 0.15 * heading_alignment
+        + 0.10 * lane_relevance
     )
 
     return is_critical, criticality
@@ -361,9 +366,9 @@ def get_ego_state(ego_id):
 
     speed = traci.vehicle.getSpeed(ego_id)
 
-    angle = math.radians(
-        traci.vehicle.getAngle(ego_id)
-    )
+    heading_deg = traci.vehicle.getAngle(ego_id)
+
+    angle = math.radians(heading_deg)
 
     vx = speed * math.sin(angle)
     vy = speed * math.cos(angle)
@@ -372,7 +377,10 @@ def get_ego_state(ego_id):
         "x": position[0],
         "y": position[1],
         "vx": vx,
-        "vy": vy
+        "vy": vy,
+        "heading": heading_deg,
+        "road_id": traci.vehicle.getRoadID(ego_id),
+        "lane_index": traci.vehicle.getLaneIndex(ego_id)
     }
 
 
@@ -457,7 +465,10 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             pos = traci.vehicle.getPosition(vid)
             speed = traci.vehicle.getSpeed(vid)
-            angle = math.radians(traci.vehicle.getAngle(vid))
+            heading_deg = traci.vehicle.getAngle(vid)
+            angle = math.radians(heading_deg)
+            sender_road = traci.vehicle.getRoadID(vid)
+            sender_lane = traci.vehicle.getLaneIndex(vid)
 
             vx = speed * math.sin(angle)
             vy = speed * math.cos(angle)
@@ -467,15 +478,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             reported_y = pos[1]
             reported_vx = vx
             reported_vy = vy
-
-            is_forged = vid in attacked_ids
-
-            # Apply simulated forgery.
-            if is_forged:
-                reported_x += 30.0
-                reported_y += 25.0
-                reported_vx += 8.0
-                reported_vy -= 6.0
 
             # Initialize tracker using the actual vehicle state.
             # First observation cannot be evaluated yet.
@@ -493,26 +495,53 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     "sender": vid,
                     "fake": is_forged,
                     "classification": "not_evaluated",
-                    "nis": None,
-                    "residual": None,
-                    "detected": None,
-                    "ttc": None,
-                    "distance": None,
-                    "closing_speed": None,
-                    "cpa_distance": None,
-                    "critical": None,
-                    "criticality": None
+                    "nis": nis,
+                    "residual": residual,
+                    "detected": detected,
+                    "ttc": ttc,
+                    "distance": distance,
+                    "closing_speed": closing_speed,
+                    "cpa_distance": cpa_distance,
+                    "critical": critical,
+                    "criticality": criticality,
+                    "classification": classification
                 })
 
                 continue
 
+            bsm_messages = [{
+                "sender": vid,
+                "timestamp": now,
+                "x": reported_x,
+                "y": reported_y,
+                "vx": reported_vx,
+                "vy": reported_vy,
+                "fake": False
+            }]
+
+            # Apply simulated forgery.
+            if vid in attacked_ids:
+                bsm_messages.append({
+                    "sender": vid,
+                    "timestamp": now,
+                    "x": reported_x + 30.0,
+                    "y": reported_y + 25.0,
+                    "vx": reported_vx + 8.0,
+                    "vy": reported_vy - 6.0,
+                    "fake": True,
+                    "message_type": "forged"
+                })
+
             # Evaluate the reported BSM using the Kalman tracker.
-            result = trackers[vid].update(
-                reported_x,
-                reported_y,
-                reported_vx,
-                reported_vy
-            )
+            for bsm in bsm_messages:
+                is_forged = bsm["fake"]
+
+                result = trackers[vid].update(
+                    bsm["x"],
+                    bsm["y"],
+                    bsm["vx"],
+                    bsm["vy"]
+                )
 
             nis = result["nis"]
             residual = result["position_residual"]
@@ -545,7 +574,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             # Record individual BSM evaluation.
             # Record one row per simulation step.
-            logs.append({
+            message_logs.append({
                 "time": now,
                 "arrivals": arrivals_this_step,
                 "verified": verified_this_step,
@@ -566,7 +595,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 )
             })
 
-            step += 1
 
             # Reject suspicious BSMs before queue insertion.
             if detected:
@@ -600,10 +628,27 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             # CALCULATE TTC-BASED CRITICALITY
             # -------------------------------------------------
 
+            # Calculate heading alignment
+            heading_alignment = calculate_heading_alignment(
+                sender_heading=heading_deg,
+                ego_heading=ego["heading"]
+            )
+
+            # Calculate lane relevance
+            lane_relevance = calculate_lane_relevance(
+                sender_road=sender_road,
+                sender_lane=sender_lane,
+                ego_road=ego["road_id"],
+                ego_lane=ego["lane_index"]
+            )
+
+            # Calculate composite criticality
             critical, criticality = compute_ttc_criticality(
                 distance=distance,
                 ttc=ttc,
-                closing_speed=closing_speed
+                closing_speed=closing_speed,
+                heading_alignment=heading_alignment,
+                lane_relevance=lane_relevance
             )
 
             # Update the most recently recorded BSM entry.
@@ -613,7 +658,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 "closing_speed": closing_speed,
                 "cpa_distance": cpa_distance,
                 "critical": critical,
-                "criticality": criticality
+                "criticality": criticality,
+                "heading_alignment": heading_alignment,
+                "lane_relevance": lane_relevance,
             })
 
             # -------------------------------------------------
@@ -648,7 +695,12 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             heapq.heappush(
                 priority_queue,
-                (-criticality, counter, msg)
+                (
+                    0 if critical else 1,
+                    -criticality,
+                    counter,
+                    msg
+                )
             )
 
             counter += 1
@@ -673,7 +725,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         valid_queue = []
 
         while priority_queue:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
             age = now - msg["arrival_time"]
 
             if age > DEADLINE:
@@ -687,14 +739,14 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             else:
                 heapq.heappush(
                     valid_queue,
-                    (score, cnt, msg)
+                    (priority_class, negative_criticality, cnt, msg)
                 )
 
         priority_queue = valid_queue
 
         # Verify up to K messages per simulation step.
         while priority_queue and verified_this_step < verify_capacity_k:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
 
             delay = now - msg["arrival_time"]
 
@@ -706,7 +758,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             sum(delays) / len(delays)
             if delays else 0
         )
-
+        step += 1
     traci.close()
 
     # Save simulation-step results.
@@ -803,4 +855,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
