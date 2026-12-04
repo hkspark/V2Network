@@ -1,7 +1,15 @@
 <routes>
     <vType id="car" accel="2.6" decel="4.5" sigma="0.5" length="5" minGap="2.5" maxSpeed="30"/>
+    <!-- Slow receiver type: low maxSpeed so the ego stays in the network the whole run. -->
+    <vType id="egocar" accel="2.0" decel="4.5" sigma="0.0" length="5" minGap="2.5" maxSpeed="5"/>
 
     <route id="r0" edges="E0"/>
+
+    <!-- STABLE EGO (the receiver). Departs at t=0 and crawls at <=5 m/s, so on the
+         2000 m edge it covers ~1500 m in 300 s and never exits before the run ends.
+         The scripts select the vehicle whose id starts with "ego" as the receiver,
+         which keeps a single, consistent reference for the whole simulation. -->
+    <vehicle id="ego" type="egocar" route="r0" depart="0" departLane="1" departSpeed="0"/>
 
     <flow id="dense_flow"
           type="car"

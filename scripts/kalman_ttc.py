@@ -10,6 +10,12 @@ import traci
 import pandas as pd
 import numpy as np
 
+# NEW: attack generator + shared metrics/ground-truth support
+from attacks import make_attacker
+from attack_support import (
+    ghost_sender_state, true_ttc_critical, RunMetrics, append_runs_csv,
+)
+
 
 BASE = Path(__file__).resolve().parent.parent
 MAPS = BASE / "maps"
@@ -23,8 +29,8 @@ SIM_END = 300.0
 BSM_RESIDUAL_THRESHOLD = 20.0
 # TTC and criticality configuration
 COLLISION_DISTANCE_M = 2.5
-TTC_HORIZON = 5.0
-MAX_CRITICALITY_RANGE = 300.0
+TTC_HORIZON = 3.0
+MAX_CRITICALITY_RANGE = 15.0
 CRITICALITY_THRESHOLD = 0.70
 MAX_CLOSING_SPEED_MPS = 30.0
 TTC_DISCREPANCY_THRESHOLD = 1.0
@@ -99,12 +105,12 @@ class SimpleKalmanTracker:
 
         return self.x.copy()
 
-    def update(self, meas_x, meas_y, meas_vx, meas_vy):
+    
+    def evaluate(self, meas_x, meas_y, meas_vx, meas_vy):
         """
-        Predict, calculate innovation and NIS, then update only
-        if the measurement passes the statistical gate.
+        Evaluate a BSM against the already-predicted state.
+        Does not perform another prediction or update the track.
         """
-        predicted_state = self.predict()
 
         z = np.array([
             meas_x,
@@ -115,11 +121,10 @@ class SimpleKalmanTracker:
 
         H = np.eye(4)
 
-        innovation = z - (H @ predicted_state)
+        innovation = z - (H @ self.x)
 
         S = H @ self.P @ H.T + self.R
 
-        # NIS: innovation.T * inverse(S) * innovation
         nis = float(
             innovation.T @ np.linalg.solve(S, innovation)
         )
@@ -128,110 +133,134 @@ class SimpleKalmanTracker:
             np.linalg.norm(innovation[:2])
         )
 
-        # 4 degrees of freedom, approximately 99% confidence
         nis_threshold = 13.2767
 
-        # Reject BSMs when position innovation exceeds 20 meters.
-        # 4 degrees of freedom, approximately 99% confidence
-        # Reject BSMs based on position residual or statistical inconsistency.
-        suspicious = (
+        residual_flag = (
             position_residual > BSM_RESIDUAL_THRESHOLD
-            or nis > nis_threshold
         )
 
-        if not suspicious:
-            K = self.P @ H.T @ np.linalg.inv(S)
+        nis_flag = nis > nis_threshold
 
-            self.x = predicted_state + K @ innovation
-
-            I = np.eye(4)
-
-            # Joseph form covariance update for numerical stability
-            self.P = (
-                (I - K @ H) @ self.P @ (I - K @ H).T
-                + K @ self.R @ K.T
-            )
+        suspicious = residual_flag or nis_flag
 
         return {
             "nis": nis,
-            "threshold": BSM_RESIDUAL_THRESHOLD,
+            "nis_threshold": nis_threshold,
             "position_residual": position_residual,
+            "residual_flag": residual_flag,
+            "nis_flag": nis_flag,
             "suspicious": suspicious,
+            "innovation": innovation,
+            "S": S,
+            "H": H,
             "state": self.x.copy()
         }
 
 
+    def correct(self, result):
+        """
+        Apply one accepted BSM measurement to the predicted state.
+        Call this at most once per sender per simulation step.
+        """
+
+        if result["suspicious"]:
+            return self.x.copy()
+
+        H = result["H"]
+        innovation = result["innovation"]
+        S = result["S"]
+
+        K = self.P @ H.T @ np.linalg.inv(S)
+
+        self.x = self.x + K @ innovation
+
+        I = np.eye(4)
+
+        self.P = (
+            (I - K @ H) @ self.P @ (I - K @ H).T
+            + K @ self.R @ K.T
+        )
+
+        return self.x.copy()
+
+    
+def calculate_heading_alignment(sender_heading, ego_heading):
+
+    angle_difference = abs(sender_heading - ego_heading) % 360
+
+    if angle_difference > 180:
+        angle_difference = 360 - angle_difference
+
+    alignment = max(
+        0.0,
+        math.cos(math.radians(angle_difference))
+    )
+
+    return alignment
+
+def calculate_lane_relevance(
+    sender_road,
+    sender_lane,
+    ego_road,
+    ego_lane
+):
+
+    # Same lane on the same road
+    if sender_road == ego_road and sender_lane == ego_lane:
+        return 1.0
+
+    # Adjacent lanes on the same road
+    if (
+        sender_road == ego_road
+        and abs(sender_lane - ego_lane) == 1
+    ):
+        return 0.5
+
+    # Different road or non-adjacent lane
+    return 0.0
+
 def compute_ttc_criticality(
     distance,
     ttc,
-    closing_speed
+    closing_speed,
+    heading_alignment,
+    lane_relevance
 ):
-    """
-    Calculate a composite TTC-based criticality score.
 
-    Score range: 0.0 to 1.0
+    # Binary criticality conditions
+    is_critical = (
+        distance < MAX_CRITICALITY_RANGE
+        or ttc < TTC_HORIZON
+    )
 
-    Components:
-        TTC urgency:       50%
-        Distance:          30%
-        Closing speed:     20%
-
-    Higher score = higher verification priority.
-    """
-
-    # -------------------------------------------------
-    # TTC urgency score
-    # -------------------------------------------------
-
+    # TTC urgency
     if math.isfinite(ttc):
-
         ttc_score = max(
             0.0,
-            min(
-                1.0,
-                1.0 - (ttc / TTC_HORIZON)
-            )
+            min(1.0, 1.0 - (ttc / TTC_HORIZON))
         )
-
     else:
         ttc_score = 0.0
 
-    # -------------------------------------------------
-    # Distance score
-    # -------------------------------------------------
-
+    # Distance
     distance_score = max(
         0.0,
-        min(
-            1.0,
-            1.0 - (distance / MAX_CRITICALITY_RANGE)
-        )
+        min(1.0, 1.0 - (distance / MAX_CRITICALITY_RANGE))
     )
 
-    # -------------------------------------------------
-    # Closing speed score
-    # -------------------------------------------------
-
+    # Closing speed
     closing_score = max(
         0.0,
-        min(
-            1.0,
-            closing_speed / MAX_CLOSING_SPEED_MPS
-        )
+        min(1.0, closing_speed / MAX_CLOSING_SPEED_MPS)
     )
 
-    # -------------------------------------------------
     # Composite criticality score
-    # -------------------------------------------------
-
     criticality = (
-        0.50 * ttc_score
-        + 0.30 * distance_score
-        + 0.20 * closing_score
-    )
-
-    is_critical = (
-        criticality >= CRITICALITY_THRESHOLD
+        0.35 * ttc_score
+        + 0.25 * distance_score
+        + 0.15 * closing_score
+        + 0.15 * heading_alignment
+        + 0.10 * lane_relevance
     )
 
     return is_critical, criticality
@@ -361,9 +390,9 @@ def get_ego_state(ego_id):
 
     speed = traci.vehicle.getSpeed(ego_id)
 
-    angle = math.radians(
-        traci.vehicle.getAngle(ego_id)
-    )
+    heading_deg = traci.vehicle.getAngle(ego_id)
+
+    angle = math.radians(heading_deg)
 
     vx = speed * math.sin(angle)
     vy = speed * math.cos(angle)
@@ -372,30 +401,32 @@ def get_ego_state(ego_id):
         "x": position[0],
         "y": position[1],
         "vx": vx,
-        "vy": vy
+        "vy": vy,
+        "heading": heading_deg,
+        "road_id": traci.vehicle.getRoadID(ego_id),
+        "lane_index": traci.vehicle.getLaneIndex(ego_id)
     }
 
 
-def run_experiment(name, verify_capacity_k, attack_rate):
+def run_experiment(name, verify_capacity_k, attack_id="none",
+                   attack_params=None, seed=0, config_path=None):
     sumo_binary = "sumo"
-    config = str(MAPS / "config.sumocfg")
-    traci.start(
-        [
-            sumo_binary,
-            "-c",
-            config,
-            "--step-length",
-            str(STEP_LENGTH),
-            "--no-warnings",
-            "true",
-        ]
-    )
+    config = str(config_path) if config_path else str(MAPS / "config.sumocfg")
 
-    # Priority queue stores items as: (priority_score, insertion_counter, msg)
+    # NEW: attacker + per-run metric collector
+    attacker = make_attacker(attack_id, dt=STEP_LENGTH, seed=seed,
+                             **(attack_params or {}))
+    metrics = RunMetrics(name=name, config="Kalman-TTC",
+                         verify_capacity_k=verify_capacity_k,
+                         attack_id=attack_id, attack_params=attack_params,
+                         seed=seed)
+
+    traci.start([sumo_binary, "-c", config, "--step-length", str(STEP_LENGTH),
+                 "--no-warnings", "true"])
+
     priority_queue = []
-    trackers = {}  # Map of sender_id -> SimpleKalmanTracker
+    trackers = {}
     logs = []
-    message_logs = []
 
     total_verified = 0
     total_expired = 0
@@ -409,7 +440,6 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     total_forged_bsms_detected = 0
     total_false_alarms = 0
     total_legitimate_bsms = 0
-
     true_positives = 0
     false_positives = 0
     true_negatives = 0
@@ -425,103 +455,76 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         forged_detected_this_step = 0
         false_alarms_this_step = 0
 
+        ego = None
+        ego_id = None
         if len(veh_ids) > 0:
-            ego_id = veh_ids[0]
+            # Select the stable receiver: the vehicle whose id starts with "ego"
+            # (matches the OMNeT++ egoSumoId convention). Fall back to the first
+            # vehicle only if the scenario defines no ego.
+            ego_id = next((v for v in veh_ids if v.startswith("ego")), veh_ids[0])
             ego = get_ego_state(ego_id)
 
-        # Select existing senders to spoof.
-        # Do not attack during the first step; trackers need an initial observation.
-        sender_ids = [
-            vid for vid in veh_ids
-            if ego is not None
-            and vid != ego_id
-            and vid in trackers
-        ]
-
-        attack_count = min(attack_rate, len(sender_ids))
-
-        if step == 0 or not sender_ids:
-            attacked_ids = set()
-        else:
-            start_index = (step * attack_count) % len(sender_ids)
-
-            attacked_ids = {
-                sender_ids[(start_index + i) % len(sender_ids)]
-                for i in range(attack_count)
-            }
-
-        # Process each sender's BSM.
-        for vid in veh_ids:
-            if vid == ego_id:
-                continue
-
-            pos = traci.vehicle.getPosition(vid)
-            speed = traci.vehicle.getSpeed(vid)
-            angle = math.radians(traci.vehicle.getAngle(vid))
-
-            vx = speed * math.sin(angle)
-            vy = speed * math.cos(angle)
-
-            # Copy actual state into reported BSM values.
-            reported_x = pos[0]
-            reported_y = pos[1]
-            reported_vx = vx
-            reported_vy = vy
-
-            is_forged = vid in attacked_ids
-
-            # Apply simulated forgery.
-            if is_forged:
-                reported_x += 30.0
-                reported_y += 25.0
-                reported_vx += 8.0
-                reported_vy -= 6.0
-
-            # Initialize tracker using the actual vehicle state.
-            # First observation cannot be evaluated yet.
-            if vid not in trackers:
-                trackers[vid] = SimpleKalmanTracker(
-                    pos[0],
-                    pos[1],
-                    vx,
-                    vy,
-                    dt=STEP_LENGTH
-                )
-
-                message_logs.append({
-                    "time": now,
-                    "sender": vid,
-                    "fake": is_forged,
-                    "classification": "not_evaluated",
-                    "nis": None,
-                    "residual": None,
-                    "detected": None,
-                    "ttc": None,
-                    "distance": None,
-                    "closing_speed": None,
-                    "cpa_distance": None,
-                    "critical": None,
-                    "criticality": None
+        # Build sender observations = genuine vehicles + forged ghosts.
+        # Ghosts are independent senders with their own Kalman track (so A1/A2
+        # can pass the gate); the old attacked_ids hijack is removed.
+        senders = []
+        if ego is not None:
+            for vid in veh_ids:
+                if vid == ego_id:
+                    continue
+                pos = traci.vehicle.getPosition(vid)
+                speed = traci.vehicle.getSpeed(vid)
+                heading_deg = traci.vehicle.getAngle(vid)
+                angle = math.radians(heading_deg)
+                senders.append({
+                    "sender": vid, "x": pos[0], "y": pos[1],
+                    "vx": speed * math.sin(angle), "vy": speed * math.cos(angle),
+                    "heading": heading_deg,
+                    "road": traci.vehicle.getRoadID(vid),
+                    "lane": traci.vehicle.getLaneIndex(vid),
+                    "fake": False, "attack_id": None,
+                })
+            for fb in attacker.step(now, step, ego):
+                g = ghost_sender_state(fb, ego)
+                senders.append({
+                    "sender": g["sender"], "x": g["x"], "y": g["y"],
+                    "vx": g["vx"], "vy": g["vy"], "heading": g["heading"],
+                    "road": g["road"], "lane": g["lane"],
+                    "fake": True, "attack_id": g["attack_id"],
                 })
 
+        for s in senders:
+            vid = s["sender"]
+            reported_x, reported_y = s["x"], s["y"]
+            reported_vx, reported_vy = s["vx"], s["vy"]
+            heading_deg = s["heading"]
+            sender_road, sender_lane = s["road"], s["lane"]
+            is_forged = s["fake"]
+
+            # ground-truth critical label (metrics only; pipeline never reads it)
+            if is_forged:
+                gt_critical = False
+            else:
+                _, gt_critical = true_ttc_critical(
+                    reported_x, reported_y, reported_vx, reported_vy, ego)
+
+            # First observation initializes the track from the reported state.
+            if vid not in trackers:
+                trackers[vid] = SimpleKalmanTracker(
+                    reported_x, reported_y, reported_vx, reported_vy, dt=STEP_LENGTH)
                 continue
 
-            # Evaluate the reported BSM using the Kalman tracker.
-            result = trackers[vid].update(
-                reported_x,
-                reported_y,
-                reported_vx,
-                reported_vy
-            )
+            tracker = trackers[vid]
+            tracker.predict()
+            result = tracker.evaluate(reported_x, reported_y, reported_vx, reported_vy)
 
             nis = result["nis"]
             residual = result["position_residual"]
             detected = result["suspicious"]
 
-            # Update classification counters.
+            # Classification counters (unchanged semantics).
             if is_forged:
                 total_forged_bsms += 1
-
                 if detected:
                     true_positives += 1
                     total_forged_bsms_detected += 1
@@ -530,10 +533,8 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 else:
                     false_negatives += 1
                     classification = "false_negative"
-
             else:
                 total_legitimate_bsms += 1
-
                 if detected:
                     false_positives += 1
                     total_false_alarms += 1
@@ -543,214 +544,150 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                     true_negatives += 1
                     classification = "true_negative"
 
-            # Record individual BSM evaluation.
-            # Record one row per simulation step.
-            logs.append({
-                "time": now,
-                "arrivals": arrivals_this_step,
-                "verified": verified_this_step,
-                "expired": expired_this_step,
-                "queue_length": len(priority_queue),
-                "n_greater_than_k": int(
-                    arrivals_this_step > verify_capacity_k
-                ),
-                "critical_arrivals": critical_arrivals_this_step,
-                "critical_missed": critical_missed_this_step,
-                "forged_detected": forged_detected_this_step,
-                "false_alarms": false_alarms_this_step,
-                "mean_delay": mean_delay,
-                "mean_criticality": (
-                    sum(-item[0] for item in priority_queue)
-                    / len(priority_queue)
-                    if priority_queue else 0.0
-                )
-            })
-
-            step += 1
-
-            # Reject suspicious BSMs before queue insertion.
+            # Reject suspicious BSMs at the Kalman gate (stage 2).
             if detected:
+                metrics.add(time_s=now, sender=vid, fake=is_forged,
+                            attack_id=s["attack_id"], true_critical=gt_critical,
+                            outcome="discarded", discard_stage="kalman_gate",
+                            immediate_class=False, classification=classification,
+                            nis=nis, residual=residual, detected=True)
+                arrivals_this_step += 1
+                total_arrivals += 1
                 continue
 
-            # Calculate pure Kalman verification priority.
-            # -------------------------------------------------
-            # CALCULATE TTC
-            # -------------------------------------------------
+            # Accept: update the filter once.
+            tracker.correct(result)
 
-           # Use the Kalman-filtered sender state.
+            # TTC from the evaluate-time state (same value the prototype used).
             filtered_state = result["state"]
-
             ttc_result = calculate_ttc(
-                sender_x=filtered_state[0],
-                sender_y=filtered_state[1],
-                sender_vx=filtered_state[2],
-                sender_vy=filtered_state[3],
-                ego_x=ego["x"],
-                ego_y=ego["y"],
-                ego_vx=ego["vx"],
-                ego_vy=ego["vy"]
-            )
+                sender_x=filtered_state[0], sender_y=filtered_state[1],
+                sender_vx=filtered_state[2], sender_vy=filtered_state[3],
+                ego_x=ego["x"], ego_y=ego["y"],
+                ego_vx=ego["vx"], ego_vy=ego["vy"])
 
             ttc = ttc_result["ttc"]
             distance = ttc_result["distance"]
             closing_speed = ttc_result["closing_speed"]
             cpa_distance = ttc_result["cpa_distance"]
 
-            # -------------------------------------------------
-            # CALCULATE TTC-BASED CRITICALITY
-            # -------------------------------------------------
+            heading_alignment = calculate_heading_alignment(
+                sender_heading=heading_deg, ego_heading=ego["heading"])
+            lane_relevance = calculate_lane_relevance(
+                sender_road=sender_road, sender_lane=sender_lane,
+                ego_road=ego["road_id"], ego_lane=ego["lane_index"])
 
             critical, criticality = compute_ttc_criticality(
-                distance=distance,
-                ttc=ttc,
-                closing_speed=closing_speed
-            )
-
-            # Update the most recently recorded BSM entry.
-            message_logs[-1].update({
-                "ttc": ttc,
-                "distance": distance,
-                "closing_speed": closing_speed,
-                "cpa_distance": cpa_distance,
-                "critical": critical,
-                "criticality": criticality
-            })
-
-            # -------------------------------------------------
-            # CREATE BSM MESSAGE
-            # -------------------------------------------------
+                distance=distance, ttc=ttc, closing_speed=closing_speed,
+                heading_alignment=heading_alignment, lane_relevance=lane_relevance)
 
             msg = {
                 "arrival_time": now,
                 "sender": vid,
                 "critical": critical,
                 "fake": is_forged,
-
-                # Kalman metrics
                 "residual": residual,
                 "nis": nis,
-
-                # TTC metrics
                 "ttc": ttc,
                 "distance": distance,
                 "closing_speed": closing_speed,
                 "cpa_distance": cpa_distance,
-
-                # Criticality
                 "criticality": criticality,
-
-                "detected": detected
+                "detected": detected,
             }
+            # metric record — entered the queue; immediate class if C >= tau_h (critical)
+            rec = metrics.add(time_s=now, sender=vid, fake=is_forged,
+                              attack_id=s["attack_id"], true_critical=gt_critical,
+                              outcome="queued", discard_stage=None,
+                              immediate_class=bool(critical),
+                              classification=classification, nis=nis,
+                              residual=residual, detected=False,
+                              ttc=ttc, distance=distance, criticality=criticality)
+            msg["_rec"] = rec
 
-
-            # Negative score makes the highest criticality
-            # the first message removed from the min-heap.
-
-            heapq.heappush(
-                priority_queue,
-                (-criticality, counter, msg)
-            )
+            heapq.heappush(priority_queue,
+                           (0 if critical else 1, -criticality, counter, msg))
 
             counter += 1
             arrivals_this_step += 1
             total_arrivals += 1
 
-            if critical:
+            if critical and not is_forged:
                 critical_arrivals_this_step += 1
                 total_critical_arrivals += 1
 
         # -------------------------------------------------
-        # Queue processing happens ONCE per simulation step.
-        # It must remain outside the vehicle-processing loop.
+        # Queue processing — once per simulation step.
         # -------------------------------------------------
-
         verified_this_step = 0
         expired_this_step = 0
         critical_missed_this_step = 0
         delays = []
 
-        # Remove expired messages.
         valid_queue = []
-
         while priority_queue:
-            score, cnt, msg = heapq.heappop(priority_queue)
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
             age = now - msg["arrival_time"]
-
             if age > DEADLINE:
                 total_expired += 1
                 expired_this_step += 1
-
+                metrics.mark_expired(msg["_rec"])
                 if msg["critical"]:
                     total_critical_missed += 1
                     critical_missed_this_step += 1
-
             else:
-                heapq.heappush(
-                    valid_queue,
-                    (score, cnt, msg)
-                )
-
+                heapq.heappush(valid_queue,
+                               (priority_class, negative_criticality, cnt, msg))
         priority_queue = valid_queue
 
-        # Verify up to K messages per simulation step.
         while priority_queue and verified_this_step < verify_capacity_k:
-            score, cnt, msg = heapq.heappop(priority_queue)
-
+            priority_class, negative_criticality, cnt, msg = heapq.heappop(priority_queue)
             delay = now - msg["arrival_time"]
-
             verified_this_step += 1
             total_verified += 1
             delays.append(delay)
+            metrics.mark_verified(msg["_rec"], delay)
 
-        mean_delay = (
-            sum(delays) / len(delays)
-            if delays else 0
-        )
+        metrics.note_queue(len(priority_queue))
 
-        # Record simulation-step metrics.
-        message_logs.append({
-        "time": now,
-        "sender": vid,
-        "fake": is_forged,
-        "classification": classification,
+        mean_delay = (sum(delays) / len(delays) if delays else 0)
 
-        # Kalman results
-        "nis": nis,
-        "residual": residual,
-        "detected": detected,
-
-        # TTC results
-        "ttc": ttc if not detected else None,
-        "distance": distance if not detected else None,
-        "closing_speed": closing_speed if not detected else None,
-        "cpa_distance": cpa_distance if not detected else None,
-
-        # Criticality
-        "criticality": criticality if not detected else None
-    })
+        logs.append({
+            "time": now,
+            "arrivals": arrivals_this_step,
+            "verified": verified_this_step,
+            "expired": expired_this_step,
+            "queue_length": len(priority_queue),
+            "n_greater_than_k": int(arrivals_this_step > verify_capacity_k),
+            "critical_arrivals": critical_arrivals_this_step,
+            "critical_missed": critical_missed_this_step,
+            "forged_detected": forged_detected_this_step,
+            "false_alarms": false_alarms_this_step,
+            "mean_delay": mean_delay,
+            "mean_criticality": (
+                sum(-item[1] for item in priority_queue) / len(priority_queue)
+                if priority_queue else 0.0),
+        })
+        step += 1
 
     traci.close()
 
-    # Save simulation-step results.
     df = pd.DataFrame(logs)
-    out_file = RESULTS / f"{name}_kalman.csv"
+    out_file = RESULTS / f"{name}_kalman_ttc.csv"
     df.to_csv(out_file, index=False)
 
-    # Save individual BSM results.
-    message_df = pd.DataFrame(message_logs)
-    message_file = RESULTS / f"{name}_messages.csv"
-    message_df.to_csv(message_file, index=False)
+    # NEW: Table 2 metrics + messages.csv + runs.csv row
+    run_row = metrics.finalize(RESULTS)
+    append_runs_csv(RESULTS, [run_row])
 
     critical_miss_rate = (
         total_critical_missed / total_critical_arrivals
-        if total_critical_arrivals > 0
-        else 0
-    )
+        if total_critical_arrivals > 0 else 0)
 
     summary = {
-        "experiment": f"{name}_kalman",
+        "experiment": f"{name}_kalman_ttc",
         "verify_capacity_k": verify_capacity_k,
-        "attack_rate": attack_rate,
+        "attack_id": attack_id,
         "total_arrivals": total_arrivals,
         "total_verified": total_verified,
         "total_expired": total_expired,
@@ -764,62 +701,77 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         "forged_bsms_detected": total_forged_bsms_detected,
         "forged_detection_rate_percent": (
             total_forged_bsms_detected / total_forged_bsms * 100
-            if total_forged_bsms > 0 else 0
-        ),
+            if total_forged_bsms > 0 else 0),
         "false_alarms": total_false_alarms,
         "total_legitimate_bsms": total_legitimate_bsms,
         "false_alarm_rate_percent": (
             total_false_alarms / total_legitimate_bsms * 100
-            if total_legitimate_bsms > 0 else 0
-        ),
+            if total_legitimate_bsms > 0 else 0),
         "true_positives": true_positives,
         "false_positives": false_positives,
         "true_negatives": true_negatives,
-        "false_negatives": false_negatives
+        "false_negatives": false_negatives,
     }
-
+    summary.update({k: v for k, v in run_row.items() if k.startswith("m")})
     return summary
 
 
+def build_attack_params(args):
+    p = {"n_ghosts": args.n_ghosts, "beacons_per_step": args.beacons_per_step}
+    if args.attack == "A0":
+        p["jump_m"] = args.jump_m
+    elif args.attack == "A1":
+        p["delta_m"] = args.delta_m
+    elif args.attack == "A2":
+        p["claimed_ttc"] = args.claimed_ttc
+    return p
+
+
 def main():
-    experiments = [
-        {
-            "name": "01_dense_ecdsa_like",
-            "verify_capacity_k": 10,
-            "attack_rate": 0,
-        },
-        {
-            "name": "02_dense_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 0,
-        },
-        {
-            "name": "03_gridlock_attack_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 50,
-        },
-        {
-            "name": "04_severe_gridlock_attack_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 150,
-        },
-    ]
+    parser = argparse.ArgumentParser(description="Kalman + TTC verification policy")
+    parser.add_argument("--attack", choices=["none", "A0", "A1", "A2"], default=None,
+                        help="run a single attack; omit to run the default batch")
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--k", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--n-ghosts", type=int, default=10)
+    parser.add_argument("--beacons-per-step", type=int, default=5)
+    parser.add_argument("--jump-m", type=float, default=80.0)
+    parser.add_argument("--delta-m", type=float, default=4.0)
+    parser.add_argument("--claimed-ttc", type=float, default=3.0)
+    args = parser.parse_args()
+
+    if args.attack is not None:
+        experiments = [{"name": args.name or f"kalmanttc_{args.attack}",
+                        "verify_capacity_k": args.k, "attack_id": args.attack,
+                        "attack_params": build_attack_params(args)}]
+    else:
+        experiments = [
+            {"name": "01_dense_ecdsa_like", "verify_capacity_k": 10,
+             "attack_id": "none", "attack_params": {}},
+            {"name": "02_dense_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "none", "attack_params": {}},
+            {"name": "03_gridlock_attack_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "A0", "attack_params": {"n_ghosts": 10, "beacons_per_step": 5}},
+            {"name": "04_severe_gridlock_attack_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "A0", "attack_params": {"n_ghosts": 30, "beacons_per_step": 5}},
+        ]
 
     summaries = []
-
     for exp in experiments:
-        print(f"Running Kalman Policy Experiment: {exp['name']}...")
-        summary = run_experiment(
-            name=exp["name"],
-            verify_capacity_k=exp["verify_capacity_k"],
-            attack_rate=exp["attack_rate"],
-        )
-        summaries.append(summary)
-        print(summary)
+        for run in range(args.runs):
+            run_id = exp["name"] if args.runs == 1 else f"{exp['name']}_run_{run}"
+            print(f"Running Kalman Policy Experiment: {run_id}...")
+            summary = run_experiment(
+                name=run_id, verify_capacity_k=exp["verify_capacity_k"],
+                attack_id=exp["attack_id"], attack_params=exp["attack_params"],
+                seed=args.seed + run)
+            summaries.append(summary)
+            print(summary)
 
     summary_df = pd.DataFrame(summaries)
-    summary_df.to_csv(RESULTS / "kalman_summary.csv", index=False)
-
+    summary_df.to_csv(RESULTS / "kalman_ttc_summary.csv", index=False)
     print("\nKalman experiments finished. Results saved in results/")
 
 
