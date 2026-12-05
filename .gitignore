@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+# Virtual environments
+sumo_env/
+.venv/
+venv/
+# Logs
+*.log
+# Local result backups
+results_old/
+results_old_v2/
+results_old_v3/
+# Per-BSM dumps (huge, regenerable)
+results/*_messages.csv

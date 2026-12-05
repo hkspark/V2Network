@@ -9,6 +9,12 @@ from collections import deque
 import traci
 import pandas as pd
 
+# NEW: attack generator + shared metrics/ground-truth support
+from attacks import make_attacker
+from attack_support import (
+    ghost_sender_state, true_ttc_critical, RunMetrics, append_runs_csv,
+)
+
 
 BASE = Path(__file__).resolve().parent.parent
 MAPS = BASE / "maps"
@@ -50,9 +56,18 @@ def get_ttc(ego_state, sender_state):
     return distance, ttc, critical
 
 
-def run_experiment(name, verify_capacity_k, attack_rate):
+def run_experiment(name, verify_capacity_k, attack_id="none",
+                   attack_params=None, seed=0, config_path=None):
     sumo_binary = "sumo"
-    config = str(MAPS / "config.sumocfg")
+    config = str(config_path) if config_path else str(MAPS / "config.sumocfg")
+
+    # NEW: attacker + per-run metric collector
+    attacker = make_attacker(attack_id, dt=STEP_LENGTH, seed=seed,
+                             **(attack_params or {}))
+    metrics = RunMetrics(name=name, config="TTC",
+                         verify_capacity_k=verify_capacity_k,
+                         attack_id=attack_id, attack_params=attack_params,
+                         seed=seed)
 
     traci.start([
         sumo_binary,
@@ -80,11 +95,22 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         if len(veh_ids) == 0:
             continue
 
-        ego_id = veh_ids[0]
+        # Select the stable receiver: the vehicle whose id starts with "ego"
+        # (matches the OMNeT++ egoSumoId convention). Fall back to the first
+        # vehicle only if the scenario defines no ego.
+        ego_id = next((v for v in veh_ids if v.startswith("ego")), veh_ids[0])
         ego_pos = traci.vehicle.getPosition(ego_id)
         ego_speed = traci.vehicle.getSpeed(ego_id)
         ego_angle = traci.vehicle.getAngle(ego_id)
         ego_state = (ego_pos[0], ego_pos[1], ego_speed, ego_angle)
+
+        # NEW: ego kinematics for the attacker and the ground-truth labeler
+        _ego_rad = math.radians(ego_angle)
+        ego = {
+            "x": ego_pos[0], "y": ego_pos[1],
+            "vx": ego_speed * math.sin(_ego_rad),
+            "vy": ego_speed * math.cos(_ego_rad),
+        }
 
         step_arrivals = []
         #arrivals_this_step = 0
@@ -101,13 +127,22 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
             distance, ttc, critical = get_ttc(ego_state, sender_state)
 
+            # NEW: ground-truth label from the genuine vehicle's TRUE state
+            _sr = math.radians(angle)
+            svx, svy = speed * math.sin(_sr), speed * math.cos(_sr)
+            _, true_crit = true_ttc_critical(pos[0], pos[1], svx, svy, ego)
+            rec = metrics.add(time_s=now, sender=vid, fake=False, attack_id=None,
+                              true_critical=true_crit, outcome="queued",
+                              ttc=ttc, distance=distance, critical=critical)
+
             step_arrivals.append ({
                 "arrival_time": now,
                 "sender": vid,
                 "distance": distance,
                 "ttc": ttc,
                 "critical": critical,
-                "fake": False
+                "fake": False,
+                "_rec": rec,
             })
 
             #queue.append(msg)
@@ -118,16 +153,26 @@ def run_experiment(name, verify_capacity_k, attack_rate):
                 critical_arrivals_this_step += 1
                 total_critical_arrivals += 1
 
-        for i in range(attack_rate):
-            fake_msg = {
+        # NEW: forged ghosts from the attack generator replace the old flood loop.
+        # Ghosts now carry reported kinematics, so TTC-only can rank a forged
+        # collision-course ghost as safety-relevant (the weakness E3 measures).
+        for fb in attacker.step(now, step, ego):
+            g = ghost_sender_state(fb, ego)
+            distance, ttc, critical = get_ttc(
+                ego_state, (g["x"], g["y"], g["speed"], g["heading"]))
+            rec = metrics.add(time_s=now, sender=g["sender"], fake=True,
+                              attack_id=g["attack_id"], true_critical=False,
+                              outcome="queued", immediate_class=critical,
+                              ttc=ttc, distance=distance, critical=critical)
+            step_arrivals.append({
                 "arrival_time": now,
-                "sender": f"attacker_{step}_{i}",
-                "distance": 999.0,
-                "ttc": 999.0,
-                "critical": False,
-                "fake": True
-            }
-            step_arrivals.append(fake_msg)
+                "sender": g["sender"],
+                "distance": distance,
+                "ttc": ttc,
+                "critical": critical,
+                "fake": True,
+                "_rec": rec,
+            })
            #arrivals_this_step += 1
            #total_arrivals += 1
 
@@ -140,7 +185,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
 
         expired_this_step = 0
         critical_missed_this_step = 0
-        
+
         new_queue = []
 
         for msg in queue:
@@ -149,6 +194,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             if age > DEADLINE:
                 total_expired += 1
                 expired_this_step += 1
+                metrics.mark_expired(msg["_rec"])   # NEW
 
                 if msg["critical"]:
                     total_critical_missed += 1
@@ -159,7 +205,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         queue = new_queue
         #sort queue by ttc
         queue.sort(key=lambda msg: (msg["ttc"], msg["distance"]))
-        
+
         verified_this_step = 0
         delays = []
 
@@ -170,6 +216,9 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             verified_this_step += 1
             total_verified += 1
             delays.append(delay)
+            metrics.mark_verified(msg["_rec"], delay)   # NEW
+
+        metrics.note_queue(len(queue))   # NEW
 
         mean_delay = sum(delays) / len(delays) if delays else 0
 
@@ -178,7 +227,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
             "vehicles": len(veh_ids),
             "arrivals": arrivals_this_step,
             "verify_capacity_k": verify_capacity_k,
-            "attack_rate": attack_rate,
+            "attack_id": attack_id,
             "verified": verified_this_step,
             "expired": expired_this_step,
             "queue_length": len(queue),
@@ -196,6 +245,10 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     out_file = RESULTS / f"{name}.csv"
     df.to_csv(out_file, index=False)
 
+    # NEW: Table 2 metrics + messages.csv, and the runs.csv row
+    run_row = metrics.finalize(RESULTS)
+    append_runs_csv(RESULTS, [run_row])
+
     critical_miss_rate = (
         total_critical_missed / total_critical_arrivals
         if total_critical_arrivals > 0 else 0
@@ -204,7 +257,7 @@ def run_experiment(name, verify_capacity_k, attack_rate):
     summary = {
         "experiment": name,
         "verify_capacity_k": verify_capacity_k,
-        "attack_rate": attack_rate,
+        "attack_id": attack_id,
         "total_arrivals": total_arrivals,
         "total_verified": total_verified,
         "total_expired": total_expired,
@@ -213,37 +266,55 @@ def run_experiment(name, verify_capacity_k, attack_rate):
         "critical_miss_rate_percent": critical_miss_rate * 100,
         "mean_queue_length": df["queue_length"].mean(),
         "max_queue_length": df["queue_length"].max(),
-        "percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100
+        "percent_steps_N_greater_K": df["n_greater_than_k"].mean() * 100,
     }
-
+    summary.update({k: v for k, v in run_row.items() if k.startswith("m")})
     return summary
 
 
+def build_attack_params(args):
+    p = {"n_ghosts": args.n_ghosts, "beacons_per_step": args.beacons_per_step}
+    if args.attack == "A0":
+        p["jump_m"] = args.jump_m
+    elif args.attack == "A1":
+        p["delta_m"] = args.delta_m
+    elif args.attack == "A2":
+        p["claimed_ttc"] = args.claimed_ttc
+    return p
+
+
 def main():
-    experiments = [
-        {
-            "name": "01_ttc_dense_ecdsa_like",
-            "verify_capacity_k": 10,
-            "attack_rate": 0
-        },
-        {
-            "name": "02_ttc_dense_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 0
-        },
-        {
-            "name": "03_ttc_gridlock_attack_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 50
-        },
-        {
-            "name": "04_ttc_severe_gridlock_attack_pqc_like",
-            "verify_capacity_k": 2,
-            "attack_rate": 150
-        }
-    ]
-    #Will run the simulation as many times as SIM_RUNS, set to 1 because ttc will filter the same each time
-    SIM_RUNS = 1
+    parser = argparse.ArgumentParser(description="TTC-only verification policy")
+    parser.add_argument("--attack", choices=["none", "A0", "A1", "A2"], default=None,
+                        help="run a single attack; omit to run the default batch")
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--k", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--n-ghosts", type=int, default=10)
+    parser.add_argument("--beacons-per-step", type=int, default=5)
+    parser.add_argument("--jump-m", type=float, default=80.0)
+    parser.add_argument("--delta-m", type=float, default=4.0)
+    parser.add_argument("--claimed-ttc", type=float, default=3.0)
+    args = parser.parse_args()
+
+    if args.attack is not None:
+        experiments = [{"name": args.name or f"ttc_{args.attack}",
+                        "verify_capacity_k": args.k, "attack_id": args.attack,
+                        "attack_params": build_attack_params(args)}]
+    else:
+        experiments = [
+            {"name": "01_ttc_dense_ecdsa_like", "verify_capacity_k": 10,
+             "attack_id": "none", "attack_params": {}},
+            {"name": "02_ttc_dense_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "none", "attack_params": {}},
+            {"name": "03_ttc_gridlock_attack_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "A0", "attack_params": {"n_ghosts": 10, "beacons_per_step": 5}},
+            {"name": "04_ttc_severe_gridlock_attack_pqc_like", "verify_capacity_k": 2,
+             "attack_id": "A0", "attack_params": {"n_ghosts": 30, "beacons_per_step": 5}},
+        ]
+    #Will run the simulation as many times as SIM_RUNS
+    SIM_RUNS = args.runs
     summaries = []
 
     for exp in experiments:
@@ -251,9 +322,11 @@ def main():
             run_id = f"{exp['name']}_run_{run}"
             print(f"Running {run_id}...")
             summary = run_experiment(
-                name= run_id,
+                name=run_id,
                 verify_capacity_k=exp["verify_capacity_k"],
-                attack_rate=exp["attack_rate"]
+                attack_id=exp["attack_id"],
+                attack_params=exp["attack_params"],
+                seed=args.seed + run,
             )
             summaries.append(summary)
             print(summary)
